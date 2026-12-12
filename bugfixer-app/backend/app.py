@@ -1,0 +1,155 @@
+# backend/app.py
+"""Bug Fixer API: run trigger, status, run history, dashboard."""
+import os
+import uuid
+from pathlib import Path
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+import store
+from grok_fixer import generate_fix_with_grok, preflight_gate
+from pr_runner import failure_signature, fix_branch_name, open_or_update_pr, pr_body, verify_patch
+
+app = FastAPI(title="Bug Fixer App")
+FRONTEND = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+
+store.init_db()
+
+
+class FixRequest(BaseModel):
+    repo: str = ""
+    branch: str = ""
+    issue_title: str = ""
+    error_log: str = ""
+    stack: str = ""
+    snippet: str = ""
+    local_path: str = ""       # local git checkout of the repo, used for sandboxed verification
+    check_command: str = ""    # e.g. "python -m pytest -q tests/test_calc.py"
+
+
+def require_key(x_access_key: str = Header(default="")) -> dict:
+    """Access-key check for API endpoints (UI and /healthz stay open)."""
+    key = store.lookup_key(x_access_key)
+    if not key:
+        raise HTTPException(status_code=401, detail="missing_or_invalid_access_key")
+    return key
+
+
+@app.get("/healthz")
+async def healthz():
+    return {"status": "ok", "has_xai_key": bool(os.getenv("XAI_API_KEY"))}
+
+
+def _summary(file_path: str, root_cause: str) -> str:
+    root_cause = (root_cause or "").strip().replace("\n", " ")
+    if len(root_cause) > 200:
+        root_cause = root_cause[:200] + "..."
+    return f"{file_path}: {root_cause}" if file_path else root_cause
+
+
+async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: str) -> None:
+    # --- diagnosing
+    store.update_run(run_id, status="diagnosing")
+    proposal = await generate_fix_with_grok(
+        repo=req.repo,
+        issue_title=req.issue_title,
+        error_log=req.error_log,
+        snippet=req.snippet,
+        branch=req.branch,
+        stack=req.stack,
+    )
+    store.update_run(
+        run_id,
+        reason=proposal.reason,
+        root_cause=proposal.root_cause,
+        file_path=proposal.file_path,
+        confidence=proposal.confidence,
+        patch_diff=proposal.patch_diff,
+        patch_summary=_summary(proposal.file_path, proposal.root_cause),
+    )
+    if not proposal.actionable:
+        status = "failed" if proposal.reason.startswith(("grok_http_", "grok_request_failed")) else "skipped"
+        store.update_run(run_id, status=status)
+        return
+
+    # --- verifying
+    store.update_run(run_id, status="verifying")
+    if not req.local_path.strip():
+        store.update_run(run_id, status="skipped", reason="verification_skipped:missing_local_checkout")
+        return
+    v = verify_patch(
+        local_path=req.local_path.strip(),
+        base_branch=req.branch,
+        patch_diff=proposal.patch_diff,
+        fix_branch=fix_branch,
+        check_command=req.check_command,
+    )
+    store.update_run(run_id, test_result=v.test_result, reason=v.reason)
+    if not v.ok:
+        store.update_run(run_id, status="failed")
+        return
+
+    # --- PR (one per failure signature)
+    known = store.find_pr_for_signature(req.repo.strip(), signature)
+    pr = open_or_update_pr(
+        repo=req.repo.strip(),
+        base_branch=req.branch.strip(),
+        fix_branch=fix_branch,
+        local_path=req.local_path.strip(),
+        title=f"Bug Fixer: {req.issue_title.strip() or proposal.file_path or 'automated fix'}",
+        body=pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, v.test_result, signature),
+        known_pr_url=known,
+    )
+    if pr.status in ("created", "updated"):
+        store.update_run(run_id, status="pr_ready", reason=pr.reason, pr_url=pr.pr_url)
+    elif pr.status == "skipped":
+        # Verified locally; PR not opened because gh is unavailable / not logged in.
+        store.update_run(run_id, status="verified", reason=f"verified;pr_skipped:{pr.reason}", pr_url=pr.pr_url)
+    else:
+        store.update_run(run_id, status="failed", reason=pr.reason, pr_url=pr.pr_url)
+
+
+@app.post("/api/runs")
+async def create_run(req: FixRequest, background: BackgroundTasks, key: dict = Depends(require_key)):
+    if store.count_runs_this_month(key["key_id"]) >= key["monthly_limit"]:
+        raise HTTPException(status_code=429, detail="monthly_run_limit_reached")
+    run_id = str(uuid.uuid4())[:8]
+    signature = failure_signature(req.error_log, req.stack)
+    fix_branch = fix_branch_name(req.repo, signature)
+    store.create_run(
+        run_id, req.repo.strip(), req.branch.strip(), req.issue_title.strip(),
+        status="queued", signature=signature, fix_branch=fix_branch, key_id=key["key_id"],
+    )
+    gate = preflight_gate(req.repo, req.branch, req.error_log, req.stack)
+    if gate:
+        return store.update_run(run_id, status="skipped", reason=";".join(gate), confidence="low")
+    background.add_task(execute_run, run_id, req, signature, fix_branch)
+    return store.get_run(run_id)
+
+
+@app.get("/api/runs")
+async def list_runs(limit: int = 100, key: dict = Depends(require_key)):
+    return {"runs": store.list_runs(limit=max(1, min(limit, 500)))}
+
+
+@app.get("/api/runs/{run_id}")
+async def get_run(run_id: str, key: dict = Depends(require_key)):
+    run = store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.get("/api/account")
+async def account(key: dict = Depends(require_key)):
+    used = store.count_runs_this_month(key["key_id"])
+    return {"tier": key["tier"], "monthly_limit": key["monthly_limit"], "used_this_month": used}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def ui():
+    if FRONTEND.exists():
+        return FRONTEND.read_text(encoding="utf-8")
+    return "<h1>Bug Fixer</h1><p>frontend/index.html not found</p>"

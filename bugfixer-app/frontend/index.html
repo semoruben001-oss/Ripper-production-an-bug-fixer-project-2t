@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Bug Fixer</title>
+    <style>
+      body { font-family: sans-serif; max-width: 1100px; margin: 2rem auto; padding: 0 1rem; color: #222; }
+      h2 { margin-bottom: 0.25rem; }
+      .muted { color: #666; font-size: 0.9rem; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+      input, textarea { width: 100%; padding: 8px; box-sizing: border-box; font-family: inherit; }
+      textarea { font-family: monospace; }
+      button { padding: 10px 16px; cursor: pointer; }
+      table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.9rem; }
+      th, td { border-bottom: 1px solid #ddd; padding: 6px; text-align: left; vertical-align: top; }
+      tr.run { cursor: pointer; }
+      tr.run:hover { background: #f4f4f4; }
+      pre { background: #111; color: #0f0; padding: 12px; overflow: auto; white-space: pre-wrap; }
+      .badge { padding: 2px 8px; border-radius: 10px; color: #fff; font-size: 0.8rem; }
+      .queued { background: #888; } .diagnosing { background: #3b82f6; } .verifying { background: #a855f7; }
+      .pr_ready { background: #16a34a; } .verified { background: #0d9488; } .skipped { background: #d97706; }
+      .failed { background: #dc2626; }
+      .cols { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; margin-top: 24px; }
+      @media (max-width: 800px) { .cols, .grid { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <h2>Bug Fixer Runner</h2>
+    <div class="muted">Ingest an error &rarr; diagnose &amp; propose a minimal patch &rarr; verify in a temp git worktree &rarr; open or update one PR per failure.</div>
+
+    <div style="margin-top:16px;">
+      <input id="key" type="password" placeholder="Access key (sent as X-Access-Key; stored only in this browser)" autocomplete="off" />
+      <div class="grid" style="margin-top:8px;">
+        <input id="repo" placeholder="owner/repo" />
+        <input id="branch" placeholder="branch (e.g. main)" />
+      </div>
+      <input id="issue" placeholder="Issue or error title" style="margin-top:8px;" />
+      <textarea id="err" rows="5" placeholder="Paste stack trace / error log" style="margin-top:8px;"></textarea>
+      <textarea id="code" rows="6" placeholder="Paste relevant code snippet (optional)" style="margin-top:8px;"></textarea>
+      <div class="grid" style="margin-top:8px;">
+        <input id="local" placeholder="Local git checkout path for verification (optional)" />
+        <input id="check" placeholder="Check command (optional, default: python -m pytest -q)" />
+      </div>
+      <button onclick="runFix()" style="margin-top:8px;">Run Fix</button>
+      <span id="msg" class="muted"></span>
+    </div>
+
+    <div class="cols">
+      <div>
+        <h3>Run history <button onclick="loadRuns()" style="padding:4px 8px;font-size:0.8rem;">Refresh</button></h3>
+        <table>
+          <thead><tr><th>Run</th><th>Repo</th><th>Status</th><th>Reason</th><th>PR</th></tr></thead>
+          <tbody id="runs"></tbody>
+        </table>
+      </div>
+      <div>
+        <h3>Run detail</h3>
+        <div id="detail" class="muted">Select a run to inspect it.</div>
+        <h4>Diff</h4>
+        <pre id="diff">(no diff)</pre>
+      </div>
+    </div>
+
+    <script>
+      let selected = null;
+      const TERMINAL = new Set(["pr_ready", "verified", "skipped", "failed"]);
+      const keyEl = document.getElementById("key");
+      keyEl.value = localStorage.getItem("bf_key") || "";
+      keyEl.addEventListener("change", () => localStorage.setItem("bf_key", keyEl.value));
+      const hdr = (json) => Object.assign(json ? { "Content-Type": "application/json" } : {}, { "X-Access-Key": keyEl.value });
+      const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const badge = (s) => '<span class="badge ' + esc(s) + '">' + esc(s) + "</span>";
+
+      async function runFix() {
+        const v = (id) => document.getElementById(id).value;
+        document.getElementById("msg").textContent = "Submitting...";
+        const res = await fetch("/api/runs", {
+          method: "POST",
+          headers: hdr(true),
+          body: JSON.stringify({
+            repo: v("repo"),
+            branch: v("branch"),
+            issue_title: v("issue"),
+            error_log: v("err"),
+            snippet: v("code"),
+            local_path: v("local"),
+            check_command: v("check"),
+          }),
+        });
+        const data = await res.json();
+        document.getElementById("msg").textContent = "Run " + data.run_id + ": " + data.status;
+        selected = data.run_id;
+        await loadRuns();
+        poll(data.run_id);
+      }
+
+      async function poll(runId) {
+        for (let i = 0; i < 120; i++) {
+          const r = await fetch("/api/runs/" + runId, { headers: hdr() });
+          if (!r.ok) return;
+          const run = await r.json();
+          if (selected === runId) showDetail(run);
+          await loadRuns();
+          if (TERMINAL.has(run.status)) return;
+          await new Promise((res) => setTimeout(res, 1500));
+        }
+      }
+
+      async function loadRuns() {
+        const res = await fetch("/api/runs", { headers: hdr() });
+        if (!res.ok) {
+          document.getElementById("runs").innerHTML = '<tr><td colspan="5" class="muted">Enter a valid access key, then Refresh.</td></tr>';
+          return;
+        }
+        const data = await res.json();
+        const tb = document.getElementById("runs");
+        tb.innerHTML = data.runs.map((r) =>
+          '<tr class="run" onclick="selectRun(\'' + esc(r.run_id) + '\')">' +
+          "<td>" + esc(r.run_id) + "</td>" +
+          "<td>" + esc(r.repo) + "<br><span class='muted'>" + esc(r.branch) + "</span></td>" +
+          "<td>" + badge(r.status) + "</td>" +
+          "<td>" + esc(r.reason) + "</td>" +
+          "<td>" + (r.pr_url ? '<a href="' + esc(r.pr_url) + '" target="_blank" rel="noopener">PR</a>' : "") + "</td>" +
+          "</tr>"
+        ).join("") || '<tr><td colspan="5" class="muted">No runs yet.</td></tr>';
+      }
+
+      async function selectRun(runId) {
+        selected = runId;
+        const r = await fetch("/api/runs/" + runId, { headers: hdr() });
+        if (r.ok) showDetail(await r.json());
+      }
+
+      function showDetail(run) {
+        const rows = [
+          ["Run", run.run_id], ["Status", run.status], ["Reason", run.reason],
+          ["Repo", run.repo + " @ " + run.branch], ["Issue", run.issue_title],
+          ["File", run.file_path], ["Root cause", run.root_cause], ["Confidence", run.confidence],
+          ["Failure signature", run.signature], ["Fix branch", run.fix_branch],
+          ["PR", run.pr_url], ["Updated", run.updated_at],
+        ];
+        document.getElementById("detail").innerHTML =
+          "<table>" + rows.map(([k, val]) => "<tr><th>" + esc(k) + "</th><td>" + (k === "Status" ? badge(val) : esc(val)) + "</td></tr>").join("") + "</table>" +
+          (run.test_result ? "<h4>Test output</h4><pre>" + esc(run.test_result) + "</pre>" : "");
+        document.getElementById("diff").textContent = run.patch_diff || "(no diff)";
+      }
+
+      loadRuns();
+    </script>
+  </body>
+</html>
