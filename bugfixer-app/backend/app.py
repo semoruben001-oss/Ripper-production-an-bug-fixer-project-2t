@@ -1,5 +1,6 @@
 # backend/app.py
 """Bug Fixer API: run trigger, status, run history, dashboard."""
+import hmac
 import os
 import uuid
 from pathlib import Path
@@ -146,6 +147,31 @@ async def get_run(run_id: str, key: dict = Depends(require_key)):
 async def account(key: dict = Depends(require_key)):
     used = store.count_runs_this_month(key["key_id"])
     return {"tier": key["tier"], "monthly_limit": key["monthly_limit"], "used_this_month": used}
+
+
+class MintKeyRequest(BaseModel):
+    tier: str
+    label: str = ""
+    monthly_limit: int | None = None
+
+
+@app.post("/api/admin/keys")
+async def admin_mint_key(req: MintKeyRequest, x_admin_token: str = Header(default="")):
+    """Mint a paid access key without a shell (Render free plan has none).
+
+    Disabled (404) unless BUGFIXER_ADMIN_TOKEN is set. Requires header X-Admin-Token.
+    The new key is returned once; only its hash is stored.
+    """
+    expected = os.getenv("BUGFIXER_ADMIN_TOKEN", "")
+    if not expected:
+        raise HTTPException(status_code=404, detail="Not Found")
+    if not x_admin_token or not hmac.compare_digest(x_admin_token.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="invalid_admin_token")
+    try:
+        raw = store.mint_key(req.tier, req.label.strip()[:100], req.monthly_limit)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="unknown_tier")
+    return {"access_key": raw, "tier": str(req.tier).lstrip("$")}
 
 
 @app.get("/", response_class=HTMLResponse)

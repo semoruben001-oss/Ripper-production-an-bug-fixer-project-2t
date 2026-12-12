@@ -264,3 +264,37 @@ def test_full_run_verified_pr_skipped(client, key, repo, monkeypatch, mock_grok)
     assert d["test_result"].startswith("passed")
     assert "gh_not_logged_in" in d["reason"]
     assert d["fix_branch"].startswith("bugfixer/")
+
+
+# ---------- admin key minting ----------
+
+def test_admin_keys_disabled_without_token(client, monkeypatch):
+    monkeypatch.delenv("BUGFIXER_ADMIN_TOKEN", raising=False)
+    assert client.post("/api/admin/keys", json={"tier": "79"}).status_code == 404
+
+
+def test_admin_keys_rejects_wrong_or_missing_token(client, monkeypatch):
+    monkeypatch.setenv("BUGFIXER_ADMIN_TOKEN", "admin-test-token")
+    assert client.post("/api/admin/keys", json={"tier": "79"}).status_code == 401
+    r = client.post("/api/admin/keys", json={"tier": "79"}, headers={"X-Admin-Token": "nope"})
+    assert r.status_code == 401
+
+
+def test_admin_keys_mints_usable_key(client, monkeypatch):
+    monkeypatch.setenv("BUGFIXER_ADMIN_TOKEN", "admin-test-token")
+    r = client.post("/api/admin/keys", json={"tier": "$349", "label": "buyer"},
+                    headers={"X-Admin-Token": "admin-test-token"})
+    assert r.status_code == 200, r.text
+    k = r.json()["access_key"]
+    assert k.startswith("bf_") and r.json()["tier"] == "349"
+    acct = client.get("/api/account", headers=hdr(k))
+    assert acct.status_code == 200 and acct.json()["tier"] == "349"
+    with store._connect() as c:
+        rows = [dict(x) for x in c.execute("SELECT * FROM access_keys")]
+    assert k not in str(rows) and rows[0]["label"] == "buyer"
+
+
+def test_admin_keys_unknown_tier(client, monkeypatch):
+    monkeypatch.setenv("BUGFIXER_ADMIN_TOKEN", "admin-test-token")
+    r = client.post("/api/admin/keys", json={"tier": "10"}, headers={"X-Admin-Token": "admin-test-token"})
+    assert r.status_code == 400
