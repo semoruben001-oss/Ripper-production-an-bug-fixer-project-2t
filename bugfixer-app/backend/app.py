@@ -1,17 +1,21 @@
 # backend/app.py
 """Bug Fixer API: run trigger, status, run history, dashboard."""
+import asyncio
 import hmac
 import os
+import shutil
+import subprocess
 import uuid
 from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 import store
 from grok_fixer import generate_fix_with_grok, preflight_gate
 from pr_runner import failure_signature, fix_branch_name, open_or_update_pr, pr_body, verify_patch
+from remote_runner import normalize_repo, run_remote, valid_token
 
 app = FastAPI(title="Bug Fixer App")
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
@@ -27,8 +31,11 @@ class FixRequest(BaseModel):
     error_log: str = ""
     stack: str = ""
     snippet: str = ""
-    local_path: str = ""       # local git checkout of the repo, used for sandboxed verification
+    local_path: str = ""       # self-hosted only: local git checkout used instead of cloning
     check_command: str = ""    # e.g. "python -m pytest -q tests/test_calc.py"
+    # Customer's fine-grained PAT (Contents + Pull requests: read/write). Used for this run only;
+    # never stored or logged. Falls back to the server's GITHUB_TOKEN env var.
+    github_token: SecretStr = SecretStr("")
 
 
 def require_key(x_access_key: str = Header(default="")) -> dict:
@@ -39,9 +46,27 @@ def require_key(x_access_key: str = Header(default="")) -> dict:
     return key
 
 
+def _git_version() -> str:
+    if shutil.which("git") is None:
+        return ""
+    try:
+        out = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return out.strip().replace("git version ", "")
+
+
+GIT_VERSION = _git_version()
+
+
 @app.get("/healthz")
 async def healthz():
-    return {"status": "ok", "has_xai_key": bool(os.getenv("XAI_API_KEY"))}
+    return {
+        "status": "ok",
+        "has_xai_key": bool(os.getenv("XAI_API_KEY")),
+        "git": GIT_VERSION or None,
+        "has_server_github_token": bool(os.getenv("GITHUB_TOKEN")),
+    }
 
 
 def _summary(file_path: str, root_cause: str) -> str:
@@ -79,7 +104,7 @@ async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: 
     # --- verifying
     store.update_run(run_id, status="verifying")
     if not req.local_path.strip():
-        store.update_run(run_id, status="skipped", reason="verification_skipped:missing_local_checkout")
+        await execute_remote(run_id, req, proposal, signature, fix_branch)
         return
     v = verify_patch(
         local_path=req.local_path.strip(),
@@ -113,11 +138,33 @@ async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: 
         store.update_run(run_id, status="failed", reason=pr.reason, pr_url=pr.pr_url)
 
 
+async def execute_remote(run_id: str, req: FixRequest, proposal, signature: str, fix_branch: str) -> None:
+    """Hosted path: clone with the customer's token, verify, push, open/update the PR via REST."""
+    token = req.github_token.get_secret_value().strip() or os.getenv("GITHUB_TOKEN", "").strip()
+    if not token:
+        store.update_run(run_id, status="skipped", reason="verification_skipped:missing_github_token")
+        return
+    if not valid_token(token):
+        store.update_run(run_id, status="skipped", reason="verification_skipped:invalid_github_token_format")
+        return
+    title = f"Bug Fixer: {req.issue_title.strip() or proposal.file_path or 'automated fix'}"
+
+    def make_body(test_result: str) -> str:
+        return pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, test_result, signature)
+
+    res = await asyncio.to_thread(
+        run_remote, req.repo.strip(), req.branch.strip(), proposal.patch_diff, fix_branch,
+        token, req.check_command, title, make_body,
+    )
+    store.update_run(run_id, status=res.status, reason=res.reason, test_result=res.test_result, pr_url=res.pr_url)
+
+
 @app.post("/api/runs")
 async def create_run(req: FixRequest, background: BackgroundTasks, key: dict = Depends(require_key)):
     if store.count_runs_this_month(key["key_id"]) >= key["monthly_limit"]:
         raise HTTPException(status_code=429, detail="monthly_run_limit_reached")
     run_id = str(uuid.uuid4())[:8]
+    req.repo = normalize_repo(req.repo)
     signature = failure_signature(req.error_log, req.stack)
     fix_branch = fix_branch_name(req.repo, signature)
     store.create_run(

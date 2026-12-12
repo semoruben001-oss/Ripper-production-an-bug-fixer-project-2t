@@ -231,7 +231,7 @@ def test_api_gated_run_is_stored_as_skipped():
 
     c = TestClient(app)
     h = c.get("/healthz").json()
-    assert h == {"status": "ok", "has_xai_key": False}
+    assert h["status"] == "ok" and h["has_xai_key"] is False
     hdr = {"X-Access-Key": store.mint_key("79")}
     r = c.post("/api/runs", json={"repo": "owner/repo", "issue_title": "x"}, headers=hdr).json()
     assert r["status"] == "skipped"
