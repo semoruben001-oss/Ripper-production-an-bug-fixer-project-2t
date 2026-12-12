@@ -188,11 +188,12 @@ async def generate_fix_with_grok(
         return PatchProposal(False, ";".join(gate), "", "", "", "low")
     if not api_key:
         return PatchProposal(False, "missing_xai_api_key", "", "", "", "low")
+    url = os.getenv("XAI_API_URL", XAI_URL)
     prompt = build_prompt(repo, branch, issue_title, error_log, stack, snippet)
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(
-                XAI_URL,
+                url,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",

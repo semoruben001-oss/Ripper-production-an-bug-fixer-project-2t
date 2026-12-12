@@ -5,7 +5,8 @@
 - Runs a configurable check command inside that worktree.
 - Reuses one branch / PR per failure signature (branch = bugfixer/<hash(repo + signature)>)
   instead of opening duplicates.
-- PR calls go through the gh CLI and are skipped cleanly when gh is missing or not logged in.
+- Local/self-hosted path: PR calls go through the gh CLI and are skipped cleanly when gh is
+  missing or not logged in. The hosted path (clone + token + REST API) lives in remote_runner.py.
 """
 import hashlib
 import os
@@ -15,6 +16,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 DEFAULT_CHECK = "python -m pytest -q"
 CHECK_TIMEOUT = int(os.getenv("BUGFIXER_CHECK_TIMEOUT", "600"))
@@ -94,9 +96,11 @@ def verify_patch(
     patch_diff: str,
     fix_branch: str,
     check_command: str = "",
+    before_check: Callable[[str], tuple[dict, str]] | None = None,
 ) -> VerifyResult:
     """Apply patch_diff on top of base_branch in a temp worktree and run the check command.
 
+    before_check(worktree) may prepare dependencies and returns (env for the check, note).
     On success the change is committed on fix_branch inside local_path (local only, no push).
     """
     check_command = (check_command or os.getenv("BUGFIXER_CHECK_COMMAND") or DEFAULT_CHECK).strip()
@@ -136,15 +140,19 @@ def verify_patch(
         if not changed:
             return VerifyResult(False, "patch_made_no_changes", "", check_command, fix_branch)
 
+        check_env, note = (None, "")
+        if before_check is not None:
+            check_env, note = before_check(wt)
         try:
             ck = subprocess.run(
-                check_command, cwd=wt, shell=True, capture_output=True, text=True, timeout=CHECK_TIMEOUT
+                check_command, cwd=wt, shell=True, capture_output=True, text=True, timeout=CHECK_TIMEOUT,
+                env=check_env,
             )
             output = _tail((ck.stdout or "") + (ck.stderr or ""))
             passed = ck.returncode == 0
         except subprocess.TimeoutExpired:
             output, passed = f"check timed out after {CHECK_TIMEOUT}s", False
-        test_result = ("passed" if passed else "failed") + f" ({check_command})\n" + output
+        test_result = ("passed" if passed else "failed") + f" ({check_command})\n" + (note + "\n" if note else "") + output
         if not passed:
             return VerifyResult(False, "check_failed", test_result, check_command, fix_branch, changed_files=changed)
 

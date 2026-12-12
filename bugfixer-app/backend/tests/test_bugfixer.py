@@ -180,12 +180,12 @@ def test_run_skipped_without_xai_key(client, key):
     assert d["status"] == "skipped" and d["reason"] == "missing_xai_api_key"
 
 
-def test_run_diagnosed_no_local_checkout(client, key, monkeypatch, mock_grok):
+def test_run_diagnosed_no_token_or_checkout(client, key, monkeypatch, mock_grok):
     monkeypatch.setenv("XAI_API_KEY", "test-not-a-real-key")
     mock_grok()
     d = post(client, key, PAYLOAD)
     assert d["status"] == "skipped"
-    assert d["reason"] == "verification_skipped:missing_local_checkout"
+    assert d["reason"] == "verification_skipped:missing_github_token"
     assert d["confidence"] == "high"
     assert d["file_path"] == "calc.py"
     assert "+    return a + b" in d["patch_diff"]

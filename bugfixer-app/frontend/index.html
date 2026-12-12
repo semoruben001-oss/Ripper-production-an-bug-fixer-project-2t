@@ -27,21 +27,25 @@
   </head>
   <body>
     <h2>Bug Fixer Runner</h2>
-    <div class="muted">Ingest an error &rarr; diagnose &amp; propose a minimal patch &rarr; verify in a temp git worktree &rarr; open or update one PR per failure.</div>
+    <div class="muted">Paste an error &rarr; we diagnose &amp; propose a minimal patch &rarr; clone your repo and run your tests on the patched code &rarr; if they pass, open or update one PR per failure.</div>
 
     <div style="margin-top:16px;">
       <input id="key" type="password" placeholder="Access key (sent as X-Access-Key; stored only in this browser)" autocomplete="off" />
       <div class="grid" style="margin-top:8px;">
-        <input id="repo" placeholder="owner/repo" />
+        <input id="repo" placeholder="owner/repo or https://github.com/owner/repo" />
         <input id="branch" placeholder="branch (e.g. main)" />
       </div>
       <input id="issue" placeholder="Issue or error title" style="margin-top:8px;" />
       <textarea id="err" rows="5" placeholder="Paste stack trace / error log" style="margin-top:8px;"></textarea>
       <textarea id="code" rows="6" placeholder="Paste relevant code snippet (optional)" style="margin-top:8px;"></textarea>
-      <div class="grid" style="margin-top:8px;">
-        <input id="local" placeholder="Local git checkout path for verification (optional)" />
-        <input id="check" placeholder="Check command (optional, default: python -m pytest -q)" />
-      </div>
+      <input id="token" type="password" autocomplete="off" style="margin-top:8px;"
+        placeholder="GitHub fine-grained token (Contents + Pull requests: Read and write on this repo)" />
+      <div class="muted" style="margin-top:4px;">Used for this run only to clone, push the fix branch and open the PR. Never stored or logged, and not saved in this browser.
+        Create one at <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub &rarr; Fine-grained tokens</a>, limited to this repository.</div>
+      <input id="check" placeholder="Check command (optional, default: python -m pytest -q; requirements.txt is installed first if present)" style="margin-top:8px;" />
+      <details style="margin-top:8px;"><summary class="muted">Advanced (self-hosted only)</summary>
+        <input id="local" placeholder="Local git checkout path on the server (skips cloning; PRs then use the gh CLI)" style="margin-top:8px;" />
+      </details>
       <button onclick="runFix()" style="margin-top:8px;">Run Fix</button>
       <span id="msg" class="muted"></span>
     </div>
@@ -86,9 +90,14 @@
             snippet: v("code"),
             local_path: v("local"),
             check_command: v("check"),
+            github_token: v("token"),
           }),
         });
         const data = await res.json();
+        if (!res.ok) {
+          document.getElementById("msg").textContent = "Error: " + (data.detail || res.status);
+          return;
+        }
         document.getElementById("msg").textContent = "Run " + data.run_id + ": " + data.status;
         selected = data.run_id;
         await loadRuns();
