@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bug Fixer by Ripper Tech oi | Paste an error, get a tested pull request</title>
+<meta name="description" content="Bug Fixer takes your repo and an error log or stack trace, has Grok diagnose the root cause, writes a minimal diff, verifies it with your tests in a sandbox, and opens or updates one PR per failure signature.">
+<style>
+  :root {
+    --bg: #07090d;
+    --bg-2: #0c1017;
+    --panel: #10151e;
+    --panel-2: #141b26;
+    --border: #1f2937;
+    --border-2: #2b3849;
+    --text: #e6edf3;
+    --muted: #93a1b3;
+    --accent: #22d3ee;
+    --accent-2: #818cf8;
+    --green: #3fb950;
+    --red: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  .wrap { width: min(1120px, calc(100% - 40px)); margin: 0 auto; }
+
+  /* Nav */
+  header.nav {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(7, 9, 13, 0.85);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 700; letter-spacing: -0.01em; }
+  .brand .logo {
+    width: 30px; height: 30px; border-radius: 8px; display: grid; place-items: center;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #05070a;
+    font-family: var(--mono); font-weight: 800; font-size: 14px;
+  }
+  .brand small { color: var(--muted); font-weight: 500; margin-left: 4px; }
+  .nav nav { display: flex; align-items: center; gap: 22px; }
+  .nav nav a.link { color: var(--muted); font-size: 15px; }
+  .nav nav a.link:hover { color: var(--text); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    padding: 12px 20px; border-radius: 10px; font-weight: 600; font-size: 15px;
+    border: 1px solid transparent; transition: transform .12s ease, background .12s ease, border-color .12s ease;
+    white-space: nowrap;
+  }
+  .btn:hover { transform: translateY(-1px); }
+  .btn-primary { background: linear-gradient(135deg, var(--accent), #38bdf8); color: #04121a; box-shadow: 0 8px 30px rgba(34, 211, 238, 0.18); }
+  .btn-ghost { background: transparent; color: var(--text); border-color: var(--border-2); }
+  .btn-ghost:hover { border-color: var(--accent); }
+  .btn-sm { padding: 8px 14px; font-size: 14px; border-radius: 8px; }
+
+  /* Hero */
+  .hero { position: relative; overflow: hidden; padding: 84px 0 72px; }
+  .hero::before {
+    content: ""; position: absolute; inset: -200px 0 auto 0; height: 600px; pointer-events: none;
+    background: radial-gradient(600px 300px at 20% 20%, rgba(34, 211, 238, 0.14), transparent 70%),
+                radial-gradient(500px 300px at 85% 10%, rgba(129, 140, 248, 0.14), transparent 70%);
+  }
+  .hero .grid { position: relative; display: grid; grid-template-columns: 1.05fr 1fr; gap: 48px; align-items: center; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 13px;
+    color: var(--accent); border: 1px solid rgba(34, 211, 238, 0.3); background: rgba(34, 211, 238, 0.06);
+    padding: 4px 10px; border-radius: 999px; margin-bottom: 20px;
+  }
+  h1 { font-size: clamp(34px, 5vw, 56px); line-height: 1.08; letter-spacing: -0.03em; margin: 0 0 20px; }
+  h1 .grad { background: linear-gradient(90deg, var(--accent), var(--accent-2)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .lead { font-size: 18px; color: var(--muted); margin: 0 0 28px; max-width: 560px; }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .fine { color: var(--muted); font-size: 14px; margin-top: 14px; }
+
+  /* Terminal */
+  .term { background: var(--panel); border: 1px solid var(--border-2); border-radius: 14px; overflow: hidden; box-shadow: 0 30px 80px rgba(0,0,0,0.45); }
+  .term .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+  .term .dot { width: 11px; height: 11px; border-radius: 50%; background: #30363d; }
+  .term .dot:nth-child(1) { background: #f85149; } .term .dot:nth-child(2) { background: #d29922; } .term .dot:nth-child(3) { background: #3fb950; }
+  .term .title { margin-left: 8px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .term pre { margin: 0; padding: 18px; font-family: var(--mono); font-size: 13px; line-height: 1.65; overflow-x: auto; }
+  .c-muted { color: var(--muted); } .c-accent { color: var(--accent); } .c-red { color: #ff7b72; } .c-green { color: #7ee787; }
+  .pill { display: inline-block; font-family: var(--mono); font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid; }
+  .pill.ok { color: var(--green); border-color: rgba(63,185,80,.4); background: rgba(63,185,80,.08); }
+
+  /* Sections */
+  section { padding: 80px 0; }
+  section.alt { background: var(--bg-2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+  .sec-head { text-align: center; max-width: 680px; margin: 0 auto 44px; }
+  .sec-head .kicker { font-family: var(--mono); font-size: 13px; color: var(--accent); text-transform: uppercase; letter-spacing: .12em; }
+  h2 { font-size: clamp(28px, 3.6vw, 40px); letter-spacing: -0.025em; margin: 8px 0 12px; line-height: 1.15; }
+  .sec-head p { color: var(--muted); margin: 0; font-size: 17px; }
+
+  .steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; counter-reset: step; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 26px; }
+  .step .num {
+    width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; font-family: var(--mono); font-weight: 700;
+    color: var(--accent); background: rgba(34,211,238,.08); border: 1px solid rgba(34,211,238,.25); margin-bottom: 16px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 19px; letter-spacing: -0.01em; }
+  .card p { margin: 0; color: var(--muted); }
+  .card code { font-family: var(--mono); font-size: .9em; color: var(--text); background: var(--panel-2); padding: 1px 6px; border-radius: 5px; }
+
+  .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .feat .ico { font-family: var(--mono); color: var(--accent-2); font-size: 20px; margin-bottom: 12px; }
+
+  /* Pricing */
+  .tiers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; align-items: stretch; }
+  .tier { display: flex; flex-direction: column; position: relative; }
+  .tier.popular { border-color: rgba(34,211,238,.55); box-shadow: 0 0 0 1px rgba(34,211,238,.25), 0 20px 60px rgba(34,211,238,.08); }
+  .tier .tag { position: absolute; top: -12px; right: 20px; font-family: var(--mono); font-size: 12px; background: var(--accent); color: #04121a; padding: 2px 10px; border-radius: 999px; font-weight: 700; }
+  .tier .name { font-family: var(--mono); color: var(--muted); font-size: 14px; }
+  .tier .price { font-size: 44px; font-weight: 800; letter-spacing: -0.03em; margin: 6px 0 0; }
+  .tier .price span { font-size: 16px; color: var(--muted); font-weight: 500; letter-spacing: 0; }
+  .tier .runs { color: var(--accent); font-weight: 600; margin: 4px 0 18px; }
+  .tier ul { list-style: none; padding: 0; margin: 0 0 24px; color: var(--muted); flex: 1; }
+  .tier li { padding: 6px 0 6px 26px; position: relative; }
+  .tier li::before { content: "✓"; position: absolute; left: 0; color: var(--green); font-weight: 700; }
+
+  /* Free fix */
+  .free {
+    display: grid; grid-template-columns: 1.4fr 1fr; gap: 32px; align-items: center;
+    background: linear-gradient(135deg, rgba(34,211,238,.08), rgba(129,140,248,.08));
+    border: 1px solid rgba(34,211,238,.3); border-radius: 18px; padding: 40px;
+  }
+  .free h2 { margin-top: 0; }
+  .free p { color: var(--muted); font-size: 17px; }
+  .free .side { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 22px; font-family: var(--mono); font-size: 13px; }
+  .free .side div { padding: 6px 0; border-bottom: 1px dashed var(--border); }
+  .free .side div:last-child { border-bottom: 0; }
+
+  /* FAQ */
+  .faq { max-width: 800px; margin: 0 auto; }
+  .faq details { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 12px; padding: 0 20px; }
+  .faq summary { cursor: pointer; list-style: none; padding: 18px 0; font-weight: 600; display: flex; justify-content: space-between; gap: 16px; }
+  .faq summary::-webkit-details-marker { display: none; }
+  .faq summary::after { content: "+"; color: var(--accent); font-family: var(--mono); font-size: 20px; line-height: 1; }
+  .faq details[open] summary::after { content: "–"; }
+  .faq details p { color: var(--muted); margin: 0 0 18px; }
+
+  /* Final CTA + footer */
+  .final { text-align: center; }
+  .final p { color: var(--muted); font-size: 17px; margin: 0 auto 26px; max-width: 560px; }
+  footer { border-top: 1px solid var(--border); padding: 28px 0; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+  @media (max-width: 900px) {
+    .hero .grid, .free { grid-template-columns: 1fr; }
+    .steps, .features, .tiers { grid-template-columns: 1fr; }
+    .nav nav a.link { display: none; }
+    .hero { padding: 56px 0 48px; }
+    section { padding: 60px 0; }
+    .free { padding: 28px; }
+  }
+  @media (max-width: 480px) {
+    .brand small { display: none; }
+    .cta-row .btn { width: 100%; }
+    .wrap { width: calc(100% - 28px); }
+  }
+</style>
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top"><span class="logo">&lt;/&gt;</span> Bug Fixer <small>by Ripper Tech oi</small></a>
+    <nav>
+      <a class="link" href="#how">How it works</a>
+      <a class="link" href="#features">What you get</a>
+      <a class="link" href="#pricing">Pricing</a>
+      <a class="link" href="#faq">FAQ</a>
+      <!-- Main CTA: swap mailto links for Stripe checkout links later -->
+      <a class="btn btn-primary btn-sm" href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">Get early access</a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap grid">
+      <div>
+        <span class="eyebrow">$ bugfixer run --repo your/repo</span>
+        <h1>Paste an error.<br>Get a <span class="grad">tested fix</span> as a pull request.</h1>
+        <p class="lead">Bug Fixer takes your repo and an error log or stack trace. Grok finds the root cause and writes a minimal diff, your own tests check it in a sandbox, and the fix arrives as one pull request you review and merge.</p>
+        <div class="cta-row">
+          <!-- Main CTA: swap mailto links for Stripe checkout links later -->
+          <a class="btn btn-primary" href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">Get your first fix free</a>
+          <a class="btn btn-ghost" href="#how">See how it works</a>
+        </div>
+        <p class="fine">Send your repo and the error. Nothing is merged without you.</p>
+      </div>
+
+      <div class="term" aria-hidden="true">
+        <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="title">bugfixer · run</span></div>
+<pre><span class="c-muted">repo</span>     acme/api  <span class="c-muted">branch</span> main
+<span class="c-muted">error</span>    <span class="c-red">TypeError: unsupported operand type(s)</span>
+<span class="c-red">         for +: 'int' and 'str'</span>
+
+<span class="c-accent">▸ diagnosing</span>   root cause: total is built from a str
+                 confidence: high
+<span class="c-accent">▸ patching</span>     minimal diff in billing.py
+<span class="c-green">-    return total + item.price</span>
+<span class="c-green">+    return total + int(item.price)</span>
+<span class="c-accent">▸ verifying</span>    python -m pytest -q   <span class="pill ok">passed</span>
+<span class="c-accent">▸ pr_ready</span>     bugfixer/&lt;signature&gt; → pull request</pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="how" class="alt">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">How it works</div>
+        <h2>From stack trace to pull request in three steps</h2>
+        <p>Incomplete or non-actionable input is skipped up front with a clear reason, so a run only goes ahead when there's something real to fix.</p>
+      </div>
+      <div class="steps">
+        <div class="card step">
+          <div class="num">1</div>
+          <h3>Paste the repo and the error</h3>
+          <p>Give it the repo, branch, and the error log or stack trace. Bug Fixer keeps the root-cause search narrow instead of rewriting your codebase.</p>
+        </div>
+        <div class="card step">
+          <div class="num">2</div>
+          <h3>Grok diagnoses and patches</h3>
+          <p>Grok returns a structured diagnosis: the file, the root cause, a confidence level, and a minimal unified diff.</p>
+        </div>
+        <div class="card step">
+          <div class="num">3</div>
+          <h3>Verified, then a PR</h3>
+          <p>The diff is applied in a temporary git worktree and checked with your test command. If it passes, Bug Fixer opens or updates one pull request for that failure.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">What you get</div>
+        <h2>Fixes you can review, not guesses you have to trust</h2>
+      </div>
+      <div class="features">
+        <div class="card feat">
+          <div class="ico">{ }</div>
+          <h3>Structured diagnosis</h3>
+          <p>Every run records the file, root cause, confidence, and the reason if it was skipped or failed.</p>
+        </div>
+        <div class="card feat">
+          <div class="ico">+/−</div>
+          <h3>Minimal diffs</h3>
+          <p>Small, focused changes aimed at the root cause, so reviews stay quick.</p>
+        </div>
+        <div class="card feat">
+          <div class="ico">✓</div>
+          <h3>Sandbox verification</h3>
+          <p>Patches are tested against your repo's own check command before any pull request is opened.</p>
+        </div>
+        <div class="card feat">
+          <div class="ico">⑂</div>
+          <h3>One PR per failure</h3>
+          <p>Each failure signature maps to one fix branch. Re-runs update the same pull request instead of piling up duplicates.</p>
+        </div>
+        <div class="card feat">
+          <div class="ico">⊘</div>
+          <h3>Skip reasons</h3>
+          <p>Missing repo, branch, or error? You get a specific skip reason rather than a made-up patch.</p>
+        </div>
+        <div class="card feat">
+          <div class="ico">≡</div>
+          <h3>Run history and audit log</h3>
+          <p>A dashboard shows each run's status, diff, test output, and pull request link.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="free-fix" class="alt">
+    <div class="wrap">
+      <div class="free">
+        <div>
+          <div class="kicker" style="font-family:var(--mono);color:var(--accent);font-size:13px;text-transform:uppercase;letter-spacing:.12em">Free first fix</div>
+          <h2>See it fix a real bug in your repo, free</h2>
+          <p>Email us your repo and the error log or stack trace. We'll run Bug Fixer on it and send back the diagnosis and the proposed fix, so you can judge it on your own code before paying.</p>
+          <!-- Main CTA: swap mailto links for Stripe checkout links later -->
+          <a class="btn btn-primary" href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">Claim your free first fix</a>
+        </div>
+        <div class="side">
+          <div><span class="c-muted">to:</span> semoruben001@gmail.com</div>
+          <div><span class="c-muted">subject:</span> Bug Fixer early access</div>
+          <div><span class="c-muted">repo:</span> owner/name</div>
+          <div><span class="c-muted">branch:</span> main</div>
+          <div><span class="c-muted">error:</span> paste the log or stack trace</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="pricing">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">Pricing</div>
+        <h2>Monthly plans by runs</h2>
+        <p>Pick the plan that fits how many bugs you want fixed each month.</p>
+      </div>
+      <div class="tiers">
+        <div class="card tier">
+          <div class="name">Starter</div>
+          <div class="price">$79<span>/mo</span></div>
+          <div class="runs">50 runs / month</div>
+          <ul>
+            <li>Grok root-cause diagnosis</li>
+            <li>Minimal diffs, verified by your tests</li>
+            <li>One PR per failure signature</li>
+            <li>Run history</li>
+          </ul>
+          <a class="btn btn-ghost" href="https://buy.stripe.com/aFa28senb99u8tpd5f1VK06">Subscribe</a>
+        </div>
+        <div class="card tier popular">
+          <div class="tag">Team plan</div>
+          <div class="name">Team</div>
+          <div class="price">$349<span>/mo</span></div>
+          <div class="runs">300 runs / month</div>
+          <ul>
+            <li>Everything in Starter</li>
+            <li>6× the monthly runs</li>
+            <li>Structured diagnosis on every run</li>
+            <li>Dashboard with diffs and PR links</li>
+          </ul>
+          <a class="btn btn-primary" href="https://buy.stripe.com/5kQ28sdj75Xi8tp4yJ1VK07">Subscribe</a>
+        </div>
+        <div class="card tier">
+          <div class="name">Scale</div>
+          <div class="price">$899<span>/mo</span></div>
+          <div class="runs">2,000 runs / month</div>
+          <ul>
+            <li>Everything in Team</li>
+            <li>Highest monthly run limit</li>
+            <li>Built for agencies and busy repos</li>
+            <li>Audit log of every run</li>
+          </ul>
+          <a class="btn btn-ghost" href="https://buy.stripe.com/00w14ogvj2L6eRN2qB1VK08">Subscribe</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq" class="alt">
+    <div class="wrap">
+      <div class="sec-head">
+        <div class="kicker">FAQ</div>
+        <h2>Questions, answered</h2>
+      </div>
+      <div class="faq">
+        <details open>
+          <summary>What do I need to send?</summary>
+          <p>The repo (as owner/name), the branch, and the error log or stack trace. A code snippet or issue title helps but isn't required.</p>
+        </details>
+        <details>
+          <summary>Will Bug Fixer change my code without me?</summary>
+          <p>No. Fixes arrive as a pull request on a dedicated fix branch. You review the diff and decide whether to merge.</p>
+        </details>
+        <details>
+          <summary>How do I know the fix works?</summary>
+          <p>The patch is applied in a temporary git worktree and your check command (by default <code>python -m pytest -q</code>) runs there. If the check fails, no pull request is opened and the run is marked failed with the test output.</p>
+        </details>
+        <details>
+          <summary>What if the same bug comes up again?</summary>
+          <p>Bug Fixer groups failures by signature. Each signature gets one fix branch, and later runs update that same pull request instead of opening duplicates.</p>
+        </details>
+        <details>
+          <summary>What happens if my input is incomplete?</summary>
+          <p>The run is skipped before Grok is called, and you get a clear reason such as a missing repo, branch, or error log.</p>
+        </details>
+        <details>
+          <summary>What counts as a run?</summary>
+          <p>Each fix request you submit. Plans include 50, 300, or 2,000 runs per month.</p>
+        </details>
+        <details>
+          <summary>How does the free first fix work?</summary>
+          <p>Email your repo and the error to <a href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">semoruben001@gmail.com</a>. We'll run Bug Fixer on it and send you the diagnosis and proposed fix.</p>
+        </details>
+        <details>
+          <summary>Who is Bug Fixer for?</summary>
+          <p>Individual developers, small teams, agencies, and companies that want failing tests and production errors turned into reviewable pull requests faster.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  <section class="final">
+    <div class="wrap">
+      <h2>Stop digging through stack traces.</h2>
+      <p>Send your repo and an error, and get back a diagnosis, a minimal diff, and a tested pull request.</p>
+      <!-- Main CTA: swap mailto links for Stripe checkout links later -->
+      <a class="btn btn-primary" href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">Get your first fix free</a>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>© 2026 Ripper Tech oi · Bug Fixer</span>
+    <a href="mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access">Contact</a>
+  </div>
+</footer>
+
+</body>
+</html>
