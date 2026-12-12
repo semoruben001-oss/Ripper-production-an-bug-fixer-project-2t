@@ -56,6 +56,7 @@ Default monthly run limits (change in `store.TIERS`): $79 = 50, $349 = 300, $899
 | GET | /api/runs | X-Access-Key | run history |
 | GET | /api/runs/{run_id} | X-Access-Key | one run incl. diff and test output |
 | GET | /api/account | X-Access-Key | tier, monthly limit, runs used this month |
+| GET | /landing | none | marketing landing page (landing/index.html) |
 
 Run statuses: queued, diagnosing, verifying, pr_ready, verified (verified locally, PR skipped), skipped, failed.
 
