@@ -52,6 +52,7 @@ Default monthly run limits (change in `store.TIERS`): $79 = 50, $349 = 300, $899
 |---|---|---|---|
 | GET | /healthz | none | health |
 | GET | / | none | dashboard |
+| GET | /landing | none | marketing landing page (landing/index.html) |
 | POST | /api/runs | X-Access-Key | start a run |
 | GET | /api/runs | X-Access-Key | run history |
 | GET | /api/runs/{run_id} | X-Access-Key | one run incl. diff and test output |

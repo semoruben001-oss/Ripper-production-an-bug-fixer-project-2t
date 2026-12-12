@@ -14,6 +14,7 @@ from pr_runner import failure_signature, fix_branch_name, open_or_update_pr, pr_
 
 app = FastAPI(title="Bug Fixer App")
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+LANDING = Path(__file__).resolve().parent.parent / "landing" / "index.html"
 
 store.init_db()
 
@@ -153,3 +154,11 @@ async def ui():
     if FRONTEND.exists():
         return FRONTEND.read_text(encoding="utf-8")
     return "<h1>Bug Fixer</h1><p>frontend/index.html not found</p>"
+
+
+@app.get("/landing", response_class=HTMLResponse)
+async def landing():
+    """Public marketing landing page (static, no build step)."""
+    if LANDING.exists():
+        return LANDING.read_text(encoding="utf-8")
+    raise HTTPException(status_code=404, detail="landing/index.html not found")

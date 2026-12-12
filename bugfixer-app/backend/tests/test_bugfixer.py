@@ -129,6 +129,23 @@ def test_ui_open(client):
     assert r.status_code == 200 and "Bug Fixer" in r.text
 
 
+def test_landing_served(client):
+    r = client.get("/landing")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert "Bug Fixer" in r.text and "Ripper Tech oi" in r.text
+    assert "mailto:semoruben001@gmail.com?subject=Bug%20Fixer%20early%20access" in r.text
+    for price in ("$79", "$349", "$899"):
+        assert price in r.text
+
+
+def test_root_stays_control_panel(client):
+    root = client.get("/")
+    landing = client.get("/landing")
+    assert root.status_code == 200
+    assert root.text != landing.text
+
+
 def test_api_requires_key(client):
     assert client.get("/api/runs").status_code == 401
     assert client.post("/api/runs", json=PAYLOAD).status_code == 401
