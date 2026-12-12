@@ -119,7 +119,8 @@ async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: 
         return
 
     # --- PR (one per failure signature)
-    known = store.find_pr_for_signature(req.repo.strip(), signature)
+    owner = (store.get_run(run_id) or {}).get("key_id", "")
+    known = store.find_pr_for_signature(req.repo.strip(), signature, key_id=owner)
     pr = open_or_update_pr(
         repo=req.repo.strip(),
         base_branch=req.branch.strip(),
@@ -180,13 +181,14 @@ async def create_run(req: FixRequest, background: BackgroundTasks, key: dict = D
 
 @app.get("/api/runs")
 async def list_runs(limit: int = 100, key: dict = Depends(require_key)):
-    return {"runs": store.list_runs(limit=max(1, min(limit, 500)))}
+    return {"runs": store.list_runs(limit=max(1, min(limit, 500)), key_id=key["key_id"])}
 
 
 @app.get("/api/runs/{run_id}")
 async def get_run(run_id: str, key: dict = Depends(require_key)):
     run = store.get_run(run_id)
-    if run is None:
+    # A customer can only see their own runs; other customers' runs look like they don't exist.
+    if run is None or run.get("key_id", "") != key["key_id"]:
         raise HTTPException(status_code=404, detail="Run not found")
     return run
 

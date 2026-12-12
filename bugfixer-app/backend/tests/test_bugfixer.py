@@ -315,3 +315,23 @@ def test_root_stays_control_panel(client):
     landing = client.get("/landing")
     assert root.status_code == 200
     assert root.text != landing.text
+
+
+def test_runs_isolated_per_customer(client):
+    a = store.mint_key("79")
+    b = store.mint_key("349")
+    ra = post(client, a, {**PAYLOAD, "branch": ""})
+    rb = post(client, b, {**PAYLOAD, "branch": ""})
+    ids_a = [x["run_id"] for x in client.get("/api/runs", headers=hdr(a)).json()["runs"]]
+    ids_b = [x["run_id"] for x in client.get("/api/runs", headers=hdr(b)).json()["runs"]]
+    assert ra["run_id"] in ids_a and rb["run_id"] not in ids_a
+    assert rb["run_id"] in ids_b and ra["run_id"] not in ids_b
+    assert client.get(f"/api/runs/{rb['run_id']}", headers=hdr(a)).status_code == 404
+    assert client.get(f"/api/runs/{ra['run_id']}", headers=hdr(b)).status_code == 404
+
+
+def test_known_pr_scoped_per_customer():
+    store.create_run("iso1", "o/r", signature="sig", key_id="ka")
+    store.update_run("iso1", pr_url="https://github.com/o/r/pull/1")
+    assert store.find_pr_for_signature("o/r", "sig", key_id="ka") == "https://github.com/o/r/pull/1"
+    assert store.find_pr_for_signature("o/r", "sig", key_id="kb") == ""

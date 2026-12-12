@@ -116,24 +116,41 @@ def get_run(run_id: str) -> dict | None:
     return dict(row) if row else None
 
 
-def list_runs(limit: int = 100) -> list[dict]:
+def list_runs(limit: int = 100, key_id: str | None = None) -> list[dict]:
+    """List runs, newest first. When key_id is given, only that customer's runs are returned."""
     with _lock, _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
-        ).fetchall()
+        if key_id is None:
+            rows = conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?", (limit,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE key_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (key_id, limit),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
-def find_pr_for_signature(repo: str, signature: str) -> str:
-    """Return a previously recorded PR URL for the same repo + failure signature, if any."""
+def find_pr_for_signature(repo: str, signature: str, key_id: str | None = None) -> str:
+    """Return a previously recorded PR URL for the same repo + failure signature, if any.
+
+    When key_id is given, only PRs recorded by that customer's runs are considered.
+    """
     if not signature:
         return ""
     with _lock, _connect() as conn:
-        row = conn.execute(
-            """SELECT pr_url FROM runs WHERE repo = ? AND signature = ? AND pr_url != ''
-               ORDER BY updated_at DESC LIMIT 1""",
-            (repo, signature),
-        ).fetchone()
+        if key_id is None:
+            row = conn.execute(
+                """SELECT pr_url FROM runs WHERE repo = ? AND signature = ? AND pr_url != ''
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (repo, signature),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """SELECT pr_url FROM runs WHERE repo = ? AND signature = ? AND key_id = ?
+                   AND pr_url != '' ORDER BY updated_at DESC LIMIT 1""",
+                (repo, signature, key_id),
+            ).fetchone()
     return row["pr_url"] if row else ""
 
 
