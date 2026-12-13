@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bugfixer-wond.onrender.com/schemas/diagnostic_triage_payload.schema.json",
+  "title": "DiagnosticTriagePayload",
+  "description": "One deduplicated triage payload per failure. failure_class decides patch vs retry/quarantine.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "run_id",
+    "repo",
+    "base_sha",
+    "lease_id",
+    "idempotency_key",
+    "signature_hash",
+    "failure_class",
+    "target",
+    "exit_code",
+    "location",
+    "signal_summary",
+    "frames",
+    "retry_policy"
+  ],
+  "properties": {
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repo": {
+      "type": "string",
+      "minLength": 1
+    },
+    "base_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{7,40}$"
+    },
+    "lease_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "signature_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16,64}$"
+    },
+    "failure_class": {
+      "type": "string",
+      "enum": [
+        "logic_defect",
+        "test_harness_or_flaky",
+        "env_or_dependency",
+        "spec_or_config_mismatch"
+      ]
+    },
+    "target": {
+      "type": "string",
+      "description": "Failing command or test node id"
+    },
+    "exit_code": {
+      "type": "integer"
+    },
+    "location": {
+      "$ref": "#/$defs/FailureLocation"
+    },
+    "signal_summary": {
+      "type": "string",
+      "maxLength": 500
+    },
+    "frames": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string"
+      },
+      "description": "Top relevant application frames"
+    },
+    "retry_policy": {
+      "$ref": "#/$defs/RetryPolicy"
+    }
+  },
+  "$defs": {
+    "FailureLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line",
+        "symbol"
+      ],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "RetryPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_patch_attempts",
+        "quarantine_on_repeat_sig"
+      ],
+      "properties": {
+        "max_patch_attempts": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 2
+        },
+        "quarantine_on_repeat_sig": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    }
+  }
+}

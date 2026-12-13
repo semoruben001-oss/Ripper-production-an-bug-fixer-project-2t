@@ -176,6 +176,110 @@ def verify_patch(
         _run(["git", "-C", local_path, "worktree", "prune"])
 
 
+# ---------------------------------------------------------------- gated verification
+
+
+@dataclass
+class GatedVerify:
+    verify: VerifyResult
+    payload: object = None   # triage.DiagnosticTriagePayload | None
+    gate: object = None      # triage.gate.GateResult | None
+
+
+def _resolve_base(local_path: str, base_branch: str) -> tuple[str, str]:
+    base_ref = base_branch.strip() or "HEAD"
+    for ref in (base_ref, f"origin/{base_ref}"):
+        r = _run(["git", "-C", local_path, "rev-parse", "--verify", "--quiet", ref + "^{commit}"])
+        if r.returncode == 0:
+            return ref, r.stdout.strip()
+    return "", ""
+
+
+def gated_verify_patch(
+    local_path: str,
+    base_branch: str,
+    patch_diff: str,
+    fix_branch: str,
+    check_command: str = "",
+    before_check: Callable[[str], tuple[dict, str]] | None = None,
+    *,
+    repo: str,
+    run_id: str,
+    error_text: str,
+    lease_store=None,
+    current_base_sha: Callable[[], str] | None = None,
+) -> GatedVerify:
+    """Triage payload + lease fence + batch verification gate, then commit on PASS only.
+
+    Same contract as verify_patch (VerifyResult, fix branch updated locally on success), but the
+    commit/PR step is fenced by triage.gate.run_gate.
+    """
+    from triage.extract import build_payload
+    from triage.gate import CandidateFix, GateConfig, GateState, GateWorkspaceError, GitWorkspace, run_gate
+    from triage.lease import DEFAULT_LEASE_TTL, get_lease_store
+
+    check_command = (check_command or os.getenv("BUGFIXER_CHECK_COMMAND") or DEFAULT_CHECK).strip()
+    if not is_git_repo(local_path):
+        return GatedVerify(VerifyResult(False, "local_checkout_not_a_git_repo", check_command=check_command, fix_branch=fix_branch))
+    if not patch_diff.strip():
+        return GatedVerify(VerifyResult(False, "empty_patch", check_command=check_command, fix_branch=fix_branch))
+    base_ref, base_sha = _resolve_base(local_path, base_branch)
+    if not base_sha:
+        return GatedVerify(VerifyResult(False, f"base_branch_not_found:{base_branch}", check_command=check_command, fix_branch=fix_branch))
+
+    payload = build_payload(error_text, repo=repo, base_sha=base_sha, run_id=run_id)
+    store = lease_store if lease_store is not None else get_lease_store()
+    if not store.acquire(payload.lease_id, payload.idempotency_key, DEFAULT_LEASE_TTL):
+        return GatedVerify(VerifyResult(False, "noop:duplicate_in_flight", check_command=check_command, fix_branch=fix_branch), payload)
+
+    def refresh() -> str:
+        if current_base_sha is not None:
+            return current_base_sha()
+        return _resolve_base(local_path, base_branch)[1]
+
+    ws = GitWorkspace(local_path, before_run=before_check, timeout=CHECK_TIMEOUT)
+    try:
+        gate = run_gate([CandidateFix(payload, patch_diff)], store, ws, refresh() or base_sha,
+                        GateConfig.from_env(regression_cmd=check_command), refresh_base_sha=refresh)
+        passed = gate.passed
+        tier2 = _tail(gate.regression_output) if gate.regression_output else ""
+        item = gate.items[0] if gate.items else None
+        gate_line = f"gate: {gate.state.value} ({gate.reason})"
+        if item and item.status != "passed":
+            gate_line += f" attempt {item.attempts}/{payload.retry_policy.max_patch_attempts}"
+        test_result = (
+            ("passed" if passed else "failed") + f" ({check_command})\n"
+            + (ws.note + "\n" if ws.note else "")
+            + gate_line + "\n"
+            + f"triage: {payload.failure_class.value} sig={payload.signature_hash}\n"
+            + tier2
+        )
+        if gate.state is GateState.NOOP:
+            return GatedVerify(VerifyResult(False, f"noop:{gate.reason}", test_result, check_command, fix_branch), payload, gate)
+        if not passed:
+            item_reason = item.reason if item else gate.reason
+            if item_reason.startswith(("patch_does_not_apply", "patch_apply_failed", "empty_patch")):
+                reason = item_reason.split(";")[0]
+            elif gate.state is GateState.QUARANTINED:
+                reason = f"check_failed;quarantined:{item_reason}"
+            else:
+                reason = "check_failed"
+            return GatedVerify(VerifyResult(False, reason, test_result, check_command, fix_branch,
+                                            changed_files=[]), payload, gate)
+        changed = ws.changed_files()
+        try:
+            sha = ws.commit(f"Bug Fixer: automated fix ({fix_branch})")
+        except GateWorkspaceError as e:
+            return GatedVerify(VerifyResult(False, "commit_failed", _tail(str(e)), check_command, fix_branch), payload, gate)
+        upd = _run(["git", "-C", local_path, "update-ref", "refs/heads/" + fix_branch, sha])
+        if upd.returncode != 0:
+            return GatedVerify(VerifyResult(False, "fix_branch_update_failed", _tail(upd.stderr), check_command, fix_branch), payload, gate)
+        return GatedVerify(VerifyResult(True, "verified", test_result, check_command, fix_branch, sha, changed), payload, gate)
+    finally:
+        ws.cleanup()
+        store.release(payload.lease_id)
+
+
 # ---------------------------------------------------------------- GitHub PR
 
 
@@ -213,11 +317,13 @@ def find_existing_pr(repo: str, fix_branch: str) -> tuple[str, str]:
     return "", ""
 
 
-def pr_body(root_cause: str, file_path: str, confidence: str, test_result: str, signature: str) -> str:
+def pr_body(root_cause: str, file_path: str, confidence: str, test_result: str, signature: str,
+            failure_class: str = "") -> str:
     return (
         "## Bug Fixer automated fix\n\n"
         f"**Failing file:** {file_path or 'n/a'}\n\n"
-        f"**Root cause:** {root_cause or 'n/a'}\n\n"
+        + (f"**Failure class:** {failure_class}\n\n" if failure_class else "")
+        + f"**Root cause:** {root_cause or 'n/a'}\n\n"
         f"**Confidence:** {confidence or 'n/a'}\n\n"
         f"**Failure signature:** `{signature}`\n\n"
         "**Verification:**\n```\n" + (test_result or "n/a")[:3000] + "\n```\n"

@@ -10,6 +10,7 @@ bugfixer-app/
 │   ├── pr_runner.py      # Applies patch in temp worktree, runs check command; gh-CLI PRs for self-hosted local checkouts
 │   ├── remote_runner.py  # Hosted path: clone with the customer's token, verify, git push over HTTPS, PR via GitHub REST API
 │   ├── store.py          # SQLite: runs, status, diffs, PR URLs, hashed access keys
+│   ├── triage/           # Failure fingerprint payload + lease fence + pre-PR verification gate
 │   ├── mint_key.py       # CLI to mint an access key
 │   └── tests/
 └── frontend/
@@ -129,3 +130,22 @@ path uses the `gh` CLI and needs `BUGFIXER_ALLOW_PUSH=1` to push.
 cd backend && python -m pytest -q tests
 ```
 Grok is mocked in tests; no API key needed.
+
+## Diagnostic triage and the pre-PR gate (backend/triage/)
+
+Every failure becomes one `DiagnosticTriagePayload` (pydantic models + `diagnostic_triage_payload.schema.json`,
+JSON Schema draft 2020-12): run/lease/idempotency ids, base commit, a 16-hex `signature_hash`, a `failure_class`,
+the failing target, location, a short signal summary, up to 8 app frames and a retry policy.
+
+- **failure_class routing:** `logic_defect` and `spec_or_config_mismatch` get a patch attempt.
+  `test_harness_or_flaky` and `env_or_dependency` are not sent to the model; the run is skipped with
+  `triage_routed:retry:<class>`.
+- **Signature:** ANSI codes, timestamps, UUIDs, hex tokens, run_/lease_/idem_ ids, temp paths and line numbers are
+  normalized away, so the same root cause hashes the same across runs. File paths drop only a literal `./` prefix
+  (`.github/...` is kept intact).
+- **Gate (runs before any push/PR):** lease + idempotency fence (no-op if the lease expired or the base branch
+  moved) -> clean worktree at the base commit -> apply the patch -> tier 1 (optional `BUGFIXER_LINT_CMD`,
+  `BUGFIXER_TYPECHECK_CMD`, and the failing pytest node) -> tier 2 (the check command). If the old signature still
+  shows up the item is quarantined; other failures are retried until `max_patch_attempts`. Only `PASS` opens a PR.
+- **Lease store:** SQLite next to the runs DB by default. Redis is used only if `REDIS_URL` is set and reachable;
+  it is never required.

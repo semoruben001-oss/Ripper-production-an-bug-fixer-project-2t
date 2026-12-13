@@ -14,8 +14,10 @@ from pydantic import BaseModel, SecretStr
 
 import store
 from grok_fixer import generate_fix_with_grok, preflight_gate
-from pr_runner import failure_signature, fix_branch_name, open_or_update_pr, pr_body, verify_patch
+from pr_runner import failure_signature, fix_branch_name, gated_verify_patch, open_or_update_pr, pr_body
 from remote_runner import normalize_repo, run_remote, valid_token
+from triage.extract import triage_output
+from triage.models import route_for
 
 app = FastAPI(title="Bug Fixer App")
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
@@ -76,7 +78,19 @@ def _summary(file_path: str, root_cause: str) -> str:
     return f"{file_path}: {root_cause}" if file_path else root_cause
 
 
+def _error_text(req: FixRequest) -> str:
+    return "\n".join(x for x in (req.stack.strip(), req.error_log.strip()) if x)
+
+
 async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: str) -> None:
+    # --- triage: failure_class decides patch vs retry/quarantine before any model call
+    triage = triage_output(_error_text(req))
+    route = route_for(triage.failure_class)
+    if route != "patch":
+        store.update_run(run_id, status="skipped", confidence="low",
+                         reason=f"triage_routed:{route}:{triage.failure_class.value}")
+        return
+
     # --- diagnosing
     store.update_run(run_id, status="diagnosing")
     proposal = await generate_fix_with_grok(
@@ -106,13 +120,19 @@ async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: 
     if not req.local_path.strip():
         await execute_remote(run_id, req, proposal, signature, fix_branch)
         return
-    v = verify_patch(
-        local_path=req.local_path.strip(),
-        base_branch=req.branch,
-        patch_diff=proposal.patch_diff,
-        fix_branch=fix_branch,
-        check_command=req.check_command,
+    # Batch verification gate (lease fence -> clean worktree -> tier 1/2 checks -> PASS) before any PR.
+    gv = await asyncio.to_thread(
+        gated_verify_patch,
+        req.local_path.strip(),
+        req.branch,
+        proposal.patch_diff,
+        fix_branch,
+        req.check_command,
+        repo=req.repo.strip(),
+        run_id=run_id,
+        error_text=_error_text(req),
     )
+    v = gv.verify
     store.update_run(run_id, test_result=v.test_result, reason=v.reason)
     if not v.ok:
         store.update_run(run_id, status="failed")
@@ -127,7 +147,8 @@ async def execute_run(run_id: str, req: FixRequest, signature: str, fix_branch: 
         fix_branch=fix_branch,
         local_path=req.local_path.strip(),
         title=f"Bug Fixer: {req.issue_title.strip() or proposal.file_path or 'automated fix'}",
-        body=pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, v.test_result, signature),
+        body=pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, v.test_result, signature,
+                     triage.failure_class.value),
         known_pr_url=known,
     )
     if pr.status in ("created", "updated"):
@@ -150,12 +171,15 @@ async def execute_remote(run_id: str, req: FixRequest, proposal, signature: str,
         return
     title = f"Bug Fixer: {req.issue_title.strip() or proposal.file_path or 'automated fix'}"
 
+    failure_class = triage_output(_error_text(req)).failure_class.value
+
     def make_body(test_result: str) -> str:
-        return pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, test_result, signature)
+        return pr_body(proposal.root_cause, proposal.file_path, proposal.confidence, test_result, signature,
+                       failure_class)
 
     res = await asyncio.to_thread(
         run_remote, req.repo.strip(), req.branch.strip(), proposal.patch_diff, fix_branch,
-        token, req.check_command, title, make_body,
+        token, req.check_command, title, make_body, run_id=run_id, error_text=_error_text(req),
     )
     store.update_run(run_id, status=res.status, reason=res.reason, test_result=res.test_result, pr_url=res.pr_url)
 
