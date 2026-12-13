@@ -22,7 +22,7 @@ from typing import Callable
 
 import httpx
 
-from pr_runner import PRResult, _tail, verify_patch
+from pr_runner import PRResult, _tail, gated_verify_patch
 
 CLONE_TIMEOUT = int(os.getenv("BUGFIXER_CLONE_TIMEOUT", "180"))
 PUSH_TIMEOUT = int(os.getenv("BUGFIXER_PUSH_TIMEOUT", "120"))
@@ -225,11 +225,14 @@ def run_remote(
     check_command: str,
     title: str,
     make_body: Callable[[str], str],
+    run_id: str = "remote",
+    error_text: str = "",
 ) -> RemoteResult:
-    """Shallow-clone repo@branch, verify the patch, push fix_branch and open/update the PR."""
+    """Shallow-clone repo@branch, run the verification gate, push fix_branch and open/update the PR."""
     tmp = tempfile.mkdtemp(prefix="bugfixer-run-")
     try:
-        res = _run_remote(tmp, repo, branch, patch_diff, fix_branch, token, check_command, title, make_body)
+        res = _run_remote(tmp, repo, branch, patch_diff, fix_branch, token, check_command, title, make_body,
+                          run_id, error_text)
     except Exception as e:  # never leak a traceback with request data
         res = RemoteResult("failed", f"internal_error:{type(e).__name__}")
     finally:
@@ -239,14 +242,30 @@ def run_remote(
     return res
 
 
-def _run_remote(tmp, repo, branch, patch_diff, fix_branch, token, check_command, title, make_body) -> RemoteResult:
+def remote_head_sha(branch: str, env: dict, clone: str) -> str:
+    """Current tip of branch on the remote ('' if it cannot be read). Used by the lease fence."""
+    try:
+        r = _git(["ls-remote", "origin", f"refs/heads/{branch}"], env, cwd=clone, timeout=60)
+    except subprocess.TimeoutExpired:
+        return ""
+    parts = (r.stdout or "").split()
+    return parts[0] if r.returncode == 0 and parts else ""
+
+
+def _run_remote(tmp, repo, branch, patch_diff, fix_branch, token, check_command, title, make_body,
+                run_id="remote", error_text="") -> RemoteResult:
     env = git_env(token, tmp)
     clone = os.path.join(tmp, "repo")
     ok, reason, detail = clone_repo(repo, branch, clone, env)
     if not ok:
         return RemoteResult("failed", reason, detail)
 
-    v = verify_patch(clone, branch, patch_diff, fix_branch, check_command, before_check=install_hook(tmp))
+    gv = gated_verify_patch(
+        clone, branch, patch_diff, fix_branch, check_command, before_check=install_hook(tmp),
+        repo=repo, run_id=run_id, error_text=error_text,
+        current_base_sha=lambda: remote_head_sha(branch, env, clone),
+    )
+    v = gv.verify
     if not v.ok:
         return RemoteResult("failed", v.reason, v.test_result)
 
